@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>The Language of Love — Love Words Flower</title>
+  <style>
+    html, body, #root {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #050205;
+      color: #ffe9f1;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+    }
+    .hud {
+      position: fixed;
+      left: 16px;
+      bottom: 16px;
+      z-index: 10;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      background: rgba(12, 5, 10, 0.72);
+      border: 1px solid rgba(255, 150, 195, 0.28);
+      backdrop-filter: blur(8px);
+      padding: 8px 12px;
+      border-radius: 12px;
+      font-size: 12px;
+    }
+    .hud button {
+      background: rgba(255, 65, 145, 0.22);
+      color: #fff;
+      border: 1px solid rgba(255, 125, 185, 0.45);
+      border-radius: 8px;
+      padding: 5px 10px;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .hud button:hover {
+      background: rgba(255, 65, 145, 0.38);
+    }
+    .title {
+      position: fixed;
+      top: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 10;
+      text-align: center;
+      pointer-events: none;
+      text-shadow: 0 2px 18px rgba(255, 45, 130, 0.65);
+    }
+    .title h1 {
+      margin: 0;
+      font-size: clamp(18px, 3vw, 28px);
+      font-weight: 600;
+      letter-spacing: 0.04em;
+    }
+    .title p {
+      margin: 2px 0 0;
+      font-size: 12px;
+      opacity: 0.85;
+    }
+  </style>
+</head>
+<body>
+  <div class="title">
+    <h1>the language of love</h1>
+    <p>Drag to orbit · Scroll to zoom · Press R to replay</p>
+  </div>
+  <div class="hud">
+    <button id="btnToggle">Pause</button>
+    <button id="btnReplay">Replay (R)</button>
+    <span id="timeLabel">0.0s / 30.0s</span>
+  </div>
+  <canvas id="scene"></canvas>
+
+  <script>
+    const PHRASES = [
+      { lang: "English", text: "I Love You", dir: "ltr" },
+      { lang: "Indonesian", text: "Aku cinta kamu", dir: "ltr" },
+      { lang: "French", text: "Je t'aime", dir: "ltr" },
+      { lang: "Spanish", text: "Te amo", dir: "ltr" },
+      { lang: "Italian", text: "Ti amo", dir: "ltr" },
+      { lang: "German", text: "Ich liebe dich", dir: "ltr" },
+      { lang: "Japanese", text: "愛してる", dir: "ltr" },
+      { lang: "Korean", text: "사랑해", dir: "ltr" },
+      { lang: "Chinese", text: "我爱你", dir: "ltr" },
+      { lang: "Arabic", text: "أحبك", dir: "rtl" },
+      { lang: "Hindi", text: "मैं तुमसे प्यार करता हूँ", dir: "ltr" },
+      { lang: "Russian", text: "Я тебя люблю", dir: "ltr" },
+      { lang: "Turkish", text: "Seni seviyorum", dir: "ltr" },
+      { lang: "Thai", text: "ฉันรักคุณ", dir: "ltr" },
+      { lang: "Portuguese", text: "Eu te amo", dir: "ltr" },
+      { lang: "Dutch", text: "Ik hou van jou", dir: "ltr" }
+    ];
+
+    const canvas = document.getElementById("scene");
+    const gl = canvas.getContext("webgl", { antialias: true, alpha: false });
+    const btnToggle = document.getElementById("btnToggle");
+    const btnReplay = document.getElementById("btnReplay");
+    const timeLabel = document.getElementById("timeLabel");
+
+    if (!gl) {
+      document.body.innerHTML = "<p style='padding:24px;color:#fff'>WebGL tidak didukung di browser ini.</p>";
+      throw new Error("WebGL unsupported");
+    }
+
+    function resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.floor(window.innerWidth * dpr);
+      canvas.height = Math.floor(window.innerHeight * dpr);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    // Build multi-script atlas canvas
+    const atlasCanvas = document.createElement("canvas");
+    atlasCanvas.width = 2048;
+    atlasCanvas.height = 1024;
+    const actx = atlasCanvas.getContext("2d");
+    actx.clearRect(0, 0, atlasCanvas.width, atlasCanvas.height);
+    actx.fillStyle = "#ffffff";
+    actx.textBaseline = "middle";
+
+    const cellH = 60;
+    const uvRects = [];
+    let x = 16, y = 32;
+    for (const p of PHRASES) {
+      actx.font = "600 34px Georgia, 'Noto Serif', serif";
+      actx.direction = p.dir;
+      const w = Math.min(atlasCanvas.width - 32, Math.ceil(actx.measureText(p.text).width) + 32);
+      if (x + w > atlasCanvas.width - 16) {
+        x = 16;
+        y += cellH;
+      }
+      actx.fillText(p.text, x + 8, y);
+      uvRects.push([
+        x / atlasCanvas.width,
+        y / atlasCanvas.height,
+        (x + w) / atlasCanvas.width,
+        (y + cellH * 0.72) / atlasCanvas.height
+      ]);
+      x += w + 18;
+    }
+
+    const atlasTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlasCanvas);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    // Instanced-like point/quad cloud in pure WebGL 1.0
+    const COUNT = 4200;
+    const GOLDEN = 2.39996323;
+    const data = new Float32Array(COUNT * 8); // x,y,z, delay, colorR, colorG, colorB, uvIdx
+
+    for (let i = 0; i < COUNT; i++) {
+      const u = i / COUNT;
+      let px = 0, py = 0, pz = 0, r = 1, g = 0.3, b = 0.6, delay = u;
+
+      if (u < 0.14) {
+        // Stem
+        const t = u / 0.14;
+        const ang = i * 1.7;
+        const rad = 0.08 + 0.03 * (1.0 - t);
+        px = Math.cos(ang) * rad + Math.sin(t * 3.14) * 0.25;
+        py = -1.6 + t * 2.1;
+        pz = Math.sin(ang) * rad;
+        r = 0.16; g = 0.85; b = 0.42;
+        delay = t * 0.35;
+      } else if (u < 0.24) {
+        // Leaves
+        const t = (u - 0.14) / 0.10;
+        const side = (i % 2 === 0) ? 1 : -1;
+        px = side * (0.2 + t * 1.25);
+        py = -0.85 + Math.sin(t * 2.4) * 0.55;
+        pz = Math.cos(i * 0.7) * 0.25;
+        r = 0.22; g = 0.92; b = 0.48;
+        delay = 0.2 + t * 0.35;
+      } else {
+        // Peony-rose bloom
+        const k = (u - 0.24) / 0.76;
+        const theta = i * GOLDEN;
+        const layer = Math.floor(k * 9.0);
+        const rad = 0.15 + Math.pow(k, 0.72) * 1.75;
+        const cup = Math.sin(k * Math.PI) * 0.65 + (layer / 9.0) * 0.55;
+        px = Math.cos(theta) * rad;
+        pz = Math.sin(theta) * rad;
+        py = 0.55 + cup - Math.pow(k, 1.5) * 0.45;
+        const mixT = Math.min(1, k * 1.15);
+        r = 0.72 + mixT * 0.28;
+        g = 0.12 + mixT * 0.55;
+        b = 0.42 + mixT * 0.35;
+        delay = 0.25 + k * 0.65;
+      }
+
+      const base = i * 8;
+      data[base + 0] = px;
+      data[base + 1] = py;
+      data[base + 2] = pz;
+      data[base + 3] = delay;
+      data[base + 4] = r;
+      data[base + 5] = g;
+      data[base + 6] = b;
+      data[base + 7] = i % PHRASES.length;
+    }
+
+    const vsrc = `
+      attribute vec4 aPosDelay;
+      attribute vec4 aColUv;
+      uniform mat4 uMVP;
+      uniform float uTime;
+      uniform float uProgress;
+      varying vec3 vColor;
+      varying float vElec;
+      void main() {
+        vec3 target = aPosDelay.xyz;
+        float delay = aPosDelay.w;
+        float raw = clamp((uProgress - delay * 0.75) / 0.25, 0.0, 1.4);
+        float local = clamp(raw, 0.0, 1.0);
+        float ease = 1.0 - pow(1.0 - local, 3.0);
+
+        vec3 fromPos = target * 2.8 + vec3(
+          sin(aColUv.w * 13.0 + uTime * 0.4) * 1.4,
+          cos(aColUv.w * 7.0) * 1.2 + 0.8,
+          cos(aColUv.w * 11.0 + uTime * 0.35) * 1.4
+        );
+        vec3 pos = mix(fromPos, target, ease);
+        pos.y += sin(uTime * 1.3 + target.x * 2.0) * 0.03 * ease;
+
+        vElec = raw < 1.0 ? 1.0 : exp(-(raw - 1.0) * 2.2);
+        vec3 neon = aColUv.g > 0.7 ? vec3(0.18, 1.0, 0.45) : vec3(1.0, 0.2, 0.65);
+        vColor = mix(aColUv.rgb, neon * 1.4, vElec * 0.85);
+
+        gl_Position = uMVP * vec4(pos, 1.0);
+        gl_PointSize = clamp((18.0 / max(1.2, gl_Position.w)) * (0.65 + 0.55 * vElec), 2.0, 14.0);
+      }
+    `;
+    const fsrc = `
+      precision mediump float;
+      varying vec3 vColor;
+      varying float vElec;
+      void main() {
+        vec2 c = gl_PointCoord - 0.5;
+        float d = length(c);
+        if (d > 0.5) discard;
+        float core = smoothstep(0.5, 0.08, d);
+        float halo = smoothstep(0.5, 0.0, d) * (0.25 + 0.65 * vElec);
+        vec3 col = vColor * (0.85 + halo);
+        gl_FragColor = vec4(col, core);
+      }
+    `;
+
+    function compile(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      return s;
+    }
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsrc));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsrc));
+    gl.linkProgram(prog);
+    gl.useProgram(prog);
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+
+    const stride = 8 * 4;
+    const locPos = gl.getAttribLocation(prog, "aPosDelay");
+    const locCol = gl.getAttribLocation(prog, "aColUv");
+    gl.enableVertexAttribArray(locPos);
+    gl.vertexAttribPointer(locPos, 4, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(locCol);
+    gl.vertexAttribPointer(locCol, 4, gl.FLOAT, false, stride, 16);
+
+    const uMVP = gl.getUniformLocation(prog, "uMVP");
+    const uTime = gl.getUniformLocation(prog, "uTime");
+    const uProgress = gl.getUniformLocation(prog, "uProgress");
+
+    let yaw = 0.55, pitch = 0.22, dist = 5.2;
+    let dragging = false, lx = 0, ly = 0;
+    canvas.addEventListener("pointerdown", (e) => { dragging = true; lx = e.clientX; ly = e.clientY; });
+    window.addEventListener("pointerup", () => { dragging = false; });
+    window.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      yaw += (e.clientX - lx) * 0.008;
+      pitch = Math.max(-0.5, Math.min(1.2, pitch + (e.clientY - ly) * 0.006));
+      lx = e.clientX; ly = e.clientY;
+    });
+    canvas.addEventListener("wheel", (e) => {
+      dist = Math.max(2.2, Math.min(12.0, dist + e.deltaY * 0.004));
+    }, { passive: true });
+
+    const DURATION = 30.0;
+    let elapsed = 0.0;
+    let paused = false;
+    let last = performance.now();
+
+    function replay() {
+      elapsed = 0.0;
+      paused = false;
+      btnToggle.textContent = "Pause";
+    }
+    btnToggle.addEventListener("click", () => {
+      paused = !paused;
+      btnToggle.textContent = paused ? "Play" : "Pause";
+    });
+    btnReplay.addEventListener("click", replay);
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "r" || e.key === "R") replay();
+    });
+
+    function perspective(fov, aspect, near, far) {
+      const f = 1.0 / Math.tan(fov * 0.5);
+      const nf = 1.0 / (near - far);
+      return [
+        f / aspect, 0, 0, 0,
+        0, f, 0, 0,
+        0, 0, (far + near) * nf, -1,
+        0, 0, 2 * far * near * nf, 0
+      ];
+    }
+
+    function mulMat4(a, b) {
+      const out = new Array(16).fill(0);
+      for (let i = 0; i < 4; i++) {
+        for (let j = 0; j < 4; j++) {
+          out[j * 4 + i] =
+            a[0 * 4 + i] * b[j * 4 + 0] +
+            a[1 * 4 + i] * b[j * 4 + 1] +
+            a[2 * 4 + i] * b[j * 4 + 2] +
+            a[3 * 4 + i] * b[j * 4 + 3];
+        }
+      }
+      return out;
+    }
+
+    function lookAt(eye, center, up) {
+      const z0 = eye[0] - center[0], z1 = eye[1] - center[1], z2 = eye[2] - center[2];
+      let zl = Math.hypot(z0, z1, z2) || 1;
+      const zx = z0 / zl, zy = z1 / zl, zz = z2 / zl;
+      let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+      let xl = Math.hypot(xx, xy, xz) || 1;
+      xx /= xl; xy /= xl; xz /= xl;
+      const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+      return [
+        xx, yx, zx, 0,
+        xy, yy, zy, 0,
+        xz, yz, zz, 0,
+        -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+        -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+        -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
+        1
+      ];
+    }
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+
+    function frame(now) {
+      const dt = Math.min((now - last) * 0.001, 0.05);
+      last = now;
+      if (!paused) {
+        elapsed = Math.min(DURATION, elapsed + dt);
+      }
+      timeLabel.textContent = `${elapsed.toFixed(1)}s / ${DURATION.toFixed(1)}s`;
+
+      gl.clearColor(0.025, 0.01, 0.02, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      const aspect = canvas.width / Math.max(1, canvas.height);
+      const proj = perspective(0.66, aspect, 0.05, 100);
+      const activeYaw = yaw + (elapsed >= DURATION ? now * 0.00018 : 0);
+      const eye = [
+        Math.sin(activeYaw) * Math.cos(pitch) * dist,
+        Math.sin(pitch) * dist + 0.35,
+        Math.cos(activeYaw) * Math.cos(pitch) * dist
+      ];
+      const view = lookAt(eye, [0, 0.25, 0], [0, 1, 0]);
+      const mvp = mulMat4(proj, view);
+
+      gl.uniformMatrix4fv(uMVP, false, new Float32Array(mvp));
+      gl.uniform1f(uTime, now * 0.001);
+      gl.uniform1f(uProgress, elapsed / DURATION);
+      gl.drawArrays(gl.POINTS, 0, COUNT);
+
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  </script>
+</body>
+</html>
