@@ -122,7 +122,7 @@
     window.addEventListener("resize", resize);
     resize();
 
-    // Build multi-script atlas canvas
+    // Atlas teks multi-bahasa (dipakai untuk membentuk tekstur quad di shader)
     const atlasCanvas = document.createElement("canvas");
     atlasCanvas.width = 2048;
     atlasCanvas.height = 1024;
@@ -131,25 +131,25 @@
     actx.fillStyle = "#ffffff";
     actx.textBaseline = "middle";
 
-    const cellH = 60;
+    const cellH = 64;
     const uvRects = [];
-    let x = 16, y = 32;
+    let ax = 16, ay = 36;
     for (const p of PHRASES) {
       actx.font = "600 34px Georgia, 'Noto Serif', serif";
       actx.direction = p.dir;
       const w = Math.min(atlasCanvas.width - 32, Math.ceil(actx.measureText(p.text).width) + 32);
-      if (x + w > atlasCanvas.width - 16) {
-        x = 16;
-        y += cellH;
+      if (ax + w > atlasCanvas.width - 16) {
+        ax = 16;
+        ay += cellH;
       }
-      actx.fillText(p.text, x + 8, y);
+      actx.fillText(p.text, ax + 8, ay);
       uvRects.push([
-        x / atlasCanvas.width,
-        y / atlasCanvas.height,
-        (x + w) / atlasCanvas.width,
-        (y + cellH * 0.72) / atlasCanvas.height
+        ax / atlasCanvas.width,
+        (ay - cellH * 0.35) / atlasCanvas.height,
+        (ax + w) / atlasCanvas.width,
+        (ay + cellH * 0.35) / atlasCanvas.height
       ]);
-      x += w + 18;
+      ax += w + 18;
     }
 
     const atlasTex = gl.createTexture();
@@ -160,105 +160,220 @@
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    // Instanced-like point/quad cloud in pure WebGL 1.0
-    const COUNT = 4200;
+    // RNG deterministik
+    function rng32(seed) {
+      let a = seed >>> 0;
+      return () => {
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+    const rnd = rng32(11);
+
+    // Kurva batang kubik (mirip STEM di PDF)
+    function bezStem(t) {
+      const s = 1 - t;
+      const p0 = [0, -2.4, 0];
+      const p1 = [0.45, -1.1, -0.25];
+      const p2 = [-0.35, 0.05, 0.25];
+      const p3 = [0.04, 1.05, 0.06];
+      return [
+        s*s*s*p0[0] + 3*s*s*t*p1[0] + 3*s*t*t*p2[0] + t*t*t*p3[0],
+        s*s*s*p0[1] + 3*s*s*t*p1[1] + 3*s*t*t*p2[1] + t*t*t*p3[1],
+        s*s*s*p0[2] + 3*s*s*t*p1[2] + 3*s*t*t*p2[2] + t*t*t*p3[2]
+      ];
+    }
+
+    // Bentuk kelopak peony-rose berlapis (72 kelopak spiral golden-angle)
+    function petalPoint(theta, u, v, layerK) {
+      const L = 0.45 + 1.55 * Math.pow(layerK, 0.72);
+      const W = 0.28 + 0.88 * Math.pow(layerK, 0.62);
+      const r0 = 0.14 + 0.26 * layerK;
+      const outline = Math.sqrt(Math.max(0, 1 - Math.pow(Math.abs(2 * Math.pow(u, 1.25) - 1), 2.3)));
+      const width = W * outline * v;
+
+      const phi = (14 + 86 * Math.pow(layerK, 1.2)) * Math.PI / 180;
+      const bend = (24 + 48 * layerK) * Math.PI / 180;
+      const a = phi + bend * Math.pow(u, 1.45);
+
+      const rho = r0 + Math.sin(a) * L * u;
+      const cup = (0.55 - 0.25 * layerK) * width * width * (0.4 + 0.6 * u);
+      const roll = 0.28 * layerK * width * Math.pow(Math.abs(v), 2.0) * Math.pow(u, 1.5);
+      const ruffle = 0.045 * W * Math.sin(u * 10.0 + v * 4.0 + theta * 2.0) * v * v * u;
+
+      const cosT = Math.cos(theta), sinT = Math.sin(theta);
+      const perpX = -sinT, perpZ = cosT;
+      const radOffset = cup + roll + ruffle;
+
+      const head = bezStem(1.0);
+      return [
+        head[0] + cosT * (rho + radOffset) + perpX * width,
+        head[1] + (0.12 * (1.0 - layerK)) + Math.cos(a) * L * u - 0.22 * layerK * u * u,
+        head[2] + sinT * (rho + radOffset) + perpZ * width
+      ];
+    }
+
+    // Bangun quad kecil (4 vertex, 2 segitiga) per kalimat agar berbentuk kelopak & teks, bukan titik bulat
+    const QUADS = 2200;
     const GOLDEN = 2.39996323;
-    const data = new Float32Array(COUNT * 8); // x,y,z, delay, colorR, colorG, colorB, uvIdx
+    const vertsPerQuad = 4;
+    const vertexData = new Float32Array(QUADS * vertsPerQuad * 11); // x,y,z, uQuad, vQuad, delay, r, g, b, uv0, uv1, uv2, uv3 -> pack to 11 floats
+    const indexData = new Uint16Array(QUADS * 6);
 
-    for (let i = 0; i < COUNT; i++) {
-      const u = i / COUNT;
-      let px = 0, py = 0, pz = 0, r = 1, g = 0.3, b = 0.6, delay = u;
+    let vPtr = 0, iPtr = 0;
+    for (let i = 0; i < QUADS; i++) {
+      const kindRoll = rnd();
+      let center = [0, 0, 0];
+      let dir = [1, 0, 0];
+      let qLen = 0.16, qH = 0.055;
+      let col = [0.85, 0.25, 0.55];
+      let delay = 0.5;
+      let isStem = 0.0;
 
-      if (u < 0.14) {
-        // Stem
-        const t = u / 0.14;
-        const ang = i * 1.7;
-        const rad = 0.08 + 0.03 * (1.0 - t);
-        px = Math.cos(ang) * rad + Math.sin(t * 3.14) * 0.25;
-        py = -1.6 + t * 2.1;
-        pz = Math.sin(ang) * rad;
-        r = 0.16; g = 0.85; b = 0.42;
-        delay = t * 0.35;
-      } else if (u < 0.24) {
-        // Leaves
-        const t = (u - 0.14) / 0.10;
-        const side = (i % 2 === 0) ? 1 : -1;
-        px = side * (0.2 + t * 1.25);
-        py = -0.85 + Math.sin(t * 2.4) * 0.55;
-        pz = Math.cos(i * 0.7) * 0.25;
-        r = 0.22; g = 0.92; b = 0.48;
-        delay = 0.2 + t * 0.35;
+      if (kindRoll < 0.14) {
+        // Batang S-curve
+        const t = rnd();
+        const p = bezStem(t);
+        const ang = rnd() * Math.PI * 2;
+        const rad = 0.085 * (1.0 - 0.25 * t);
+        center = [p[0] + Math.cos(ang) * rad, p[1], p[2] + Math.sin(ang) * rad];
+        dir = [-Math.sin(ang), 0.75, Math.cos(ang)];
+        qLen = 0.15; qH = 0.045;
+        col = [0.12 + 0.25 * t, 0.42 + 0.35 * t, 0.24 + 0.2 * t];
+        delay = t * 0.34;
+        isStem = 1.0;
+      } else if (kindRoll < 0.24) {
+        // 3 daun bertulang
+        const leafIdx = i % 3;
+        const tStem = [0.24, 0.44, 0.63][leafIdx];
+        const base = bezStem(tStem);
+        const az = [2.6, 0.45, 2.05][leafIdx];
+        const u = 0.1 + rnd() * 0.88;
+        const v = (rnd() * 2 - 1) * Math.pow(Math.sin(Math.PI * u), 0.7);
+        const len = 1.25 - leafIdx * 0.22;
+        const wid = 0.34 * Math.sin(Math.PI * u);
+        center = [
+          base[0] + Math.cos(az) * u * len - Math.sin(az) * v * wid,
+          base[1] + Math.sin(u * 2.1) * 0.32 - u * 0.25,
+          base[2] + Math.sin(az) * u * len + Math.cos(az) * v * wid
+        ];
+        dir = [Math.cos(az), 0.18, Math.sin(az)];
+        qLen = 0.14; qH = 0.042;
+        col = [0.16, 0.62 + 0.25 * u, 0.36];
+        delay = 0.22 + u * 0.24;
+        isStem = 1.0;
       } else {
-        // Peony-rose bloom
-        const k = (u - 0.24) / 0.76;
-        const theta = i * GOLDEN;
-        const layer = Math.floor(k * 9.0);
-        const rad = 0.15 + Math.pow(k, 0.72) * 1.75;
-        const cup = Math.sin(k * Math.PI) * 0.65 + (layer / 9.0) * 0.55;
-        px = Math.cos(theta) * rad;
-        pz = Math.sin(theta) * rad;
-        py = 0.55 + cup - Math.pow(k, 1.5) * 0.45;
-        const mixT = Math.min(1, k * 1.15);
-        r = 0.72 + mixT * 0.28;
-        g = 0.12 + mixT * 0.55;
-        b = 0.42 + mixT * 0.35;
-        delay = 0.25 + k * 0.65;
+        // 72 kelopak spiral golden-angle
+        const pIdx = i % 72;
+        const layerK = pIdx / 71;
+        const theta = pIdx * GOLDEN + (rnd() - 0.5) * 0.14;
+        const u = 0.08 + Math.pow(rnd(), 0.75) * 0.9;
+        const v = (rnd() * 2 - 1);
+        center = petalPoint(theta, u, v, layerK);
+        const nextP = petalPoint(theta, Math.min(1, u + 0.06), v, layerK);
+        dir = [nextP[0] - center[0], nextP[1] - center[1], nextP[2] - center[2]];
+        const dl = Math.hypot(dir[0], dir[1], dir[2]) || 1;
+        dir = [dir[0] / dl, dir[1] / dl, dir[2] / dl];
+        qLen = 0.18 + 0.08 * layerK;
+        qH = 0.045 + 0.025 * layerK;
+
+        const tone = Math.min(1, 0.15 + u * 0.65 + layerK * 0.25);
+        col = [
+          0.42 + 0.56 * tone,
+          0.07 + 0.45 * Math.pow(tone, 1.5),
+          0.26 + 0.44 * tone
+        ];
+        delay = 0.28 + (1.0 - layerK) * 0.36 + u * 0.24;
+        isStem = 0.0;
       }
 
-      const base = i * 8;
-      data[base + 0] = px;
-      data[base + 1] = py;
-      data[base + 2] = pz;
-      data[base + 3] = delay;
-      data[base + 4] = r;
-      data[base + 5] = g;
-      data[base + 6] = b;
-      data[base + 7] = i % PHRASES.length;
+      const uv = uvRects[i % uvRects.length];
+      const corners = [
+        [-1, -1, uv[0], uv[3]],
+        [ 1, -1, uv[2], uv[3]],
+        [ 1,  1, uv[2], uv[1]],
+        [-1,  1, uv[0], uv[1]]
+      ];
+      const sideDir = [-dir[2], 0.12, dir[0]];
+      const sl = Math.hypot(sideDir[0], sideDir[1], sideDir[2]) || 1;
+      sideDir[0] /= sl; sideDir[1] /= sl; sideDir[2] /= sl;
+
+      const baseVert = i * 4;
+      for (let c = 0; c < 4; c++) {
+        const [sx, sy, tu, tv] = corners[c];
+        const px = center[0] + dir[0] * sx * qLen * 0.5 + sideDir[0] * sy * qH * 0.5;
+        const py = center[1] + dir[1] * sx * qLen * 0.5 + sideDir[1] * sy * qH * 0.5;
+        const pz = center[2] + dir[2] * sx * qLen * 0.5 + sideDir[2] * sy * qH * 0.5;
+        vertexData[vPtr++] = px;
+        vertexData[vPtr++] = py;
+        vertexData[vPtr++] = pz;
+        vertexData[vPtr++] = tu;
+        vertexData[vPtr++] = tv;
+        vertexData[vPtr++] = delay;
+        vertexData[vPtr++] = col[0];
+        vertexData[vPtr++] = col[1];
+        vertexData[vPtr++] = col[2];
+        vertexData[vPtr++] = isStem;
+        vertexData[vPtr++] = (i % 97) / 97.0;
+      }
+
+      indexData[iPtr++] = baseVert + 0;
+      indexData[iPtr++] = baseVert + 1;
+      indexData[iPtr++] = baseVert + 2;
+      indexData[iPtr++] = baseVert + 0;
+      indexData[iPtr++] = baseVert + 2;
+      indexData[iPtr++] = baseVert + 3;
     }
 
     const vsrc = `
-      attribute vec4 aPosDelay;
-      attribute vec4 aColUv;
+      attribute vec3 aPos;
+      attribute vec2 aUv;
+      attribute vec4 aMeta; // delay, r, g, b
+      attribute vec2 aFlag; // isStem, seed
       uniform mat4 uMVP;
       uniform float uTime;
       uniform float uProgress;
+      varying vec2 vUv;
       varying vec3 vColor;
       varying float vElec;
+      varying float vAlpha;
       void main() {
-        vec3 target = aPosDelay.xyz;
-        float delay = aPosDelay.w;
-        float raw = clamp((uProgress - delay * 0.75) / 0.25, 0.0, 1.4);
+        float delay = aMeta.x;
+        float raw = clamp((uProgress - delay * 0.72) / 0.28, 0.0, 1.5);
         float local = clamp(raw, 0.0, 1.0);
         float ease = 1.0 - pow(1.0 - local, 3.0);
 
-        vec3 fromPos = target * 2.8 + vec3(
-          sin(aColUv.w * 13.0 + uTime * 0.4) * 1.4,
-          cos(aColUv.w * 7.0) * 1.2 + 0.8,
-          cos(aColUv.w * 11.0 + uTime * 0.35) * 1.4
+        vec3 fromPos = aPos * 2.4 + vec3(
+          sin(aFlag.y * 25.0 + uTime * 0.3) * 1.1,
+          cos(aFlag.y * 17.0) * 0.8 + 0.6,
+          cos(aFlag.y * 19.0 + uTime * 0.25) * 1.1
         );
-        vec3 pos = mix(fromPos, target, ease);
-        pos.y += sin(uTime * 1.3 + target.x * 2.0) * 0.03 * ease;
+        vec3 pos = mix(fromPos, aPos, ease);
+        pos.y += sin(uTime * 1.1 + aPos.x * 1.8) * 0.03 * ease;
 
-        vElec = raw < 1.0 ? 1.0 : exp(-(raw - 1.0) * 2.2);
-        vec3 neon = aColUv.g > 0.7 ? vec3(0.18, 1.0, 0.45) : vec3(1.0, 0.2, 0.65);
-        vColor = mix(aColUv.rgb, neon * 1.4, vElec * 0.85);
+        vElec = raw < 1.0 ? 1.0 : exp(-(raw - 1.0) * 2.0);
+        vec3 neon = aFlag.x > 0.5 ? vec3(0.18, 1.0, 0.44) : vec3(1.0, 0.16, 0.62);
+        vColor = mix(aMeta.yzw, neon * 1.35, vElec * 0.75);
+        vUv = aUv;
+        vAlpha = smoothstep(0.02, 0.35, local);
 
         gl_Position = uMVP * vec4(pos, 1.0);
-        gl_PointSize = clamp((18.0 / max(1.2, gl_Position.w)) * (0.65 + 0.55 * vElec), 2.0, 14.0);
       }
     `;
     const fsrc = `
       precision mediump float;
+      uniform sampler2D uAtlas;
+      varying vec2 vUv;
       varying vec3 vColor;
       varying float vElec;
+      varying float vAlpha;
       void main() {
-        vec2 c = gl_PointCoord - 0.5;
-        float d = length(c);
-        if (d > 0.5) discard;
-        float core = smoothstep(0.5, 0.08, d);
-        float halo = smoothstep(0.5, 0.0, d) * (0.25 + 0.65 * vElec);
-        vec3 col = vColor * (0.85 + halo);
-        gl_FragColor = vec4(col, core);
+        vec4 tex = texture2D(uAtlas, vUv);
+        float mask = max(tex.a, 0.22);
+        vec3 col = vColor * (0.75 + 0.55 * vElec) + vec3(0.25, 0.08, 0.18) * tex.a;
+        gl_FragColor = vec4(col, mask * vAlpha * 0.82);
       }
     `;
 
@@ -274,34 +389,47 @@
     gl.linkProgram(prog);
     gl.useProgram(prog);
 
-    const buf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    const vbuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbuf);
+    gl.bufferData(gl.ARRAY_BUFFER, vertexData, gl.STATIC_DRAW);
 
-    const stride = 8 * 4;
-    const locPos = gl.getAttribLocation(prog, "aPosDelay");
-    const locCol = gl.getAttribLocation(prog, "aColUv");
+    const ibuf = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibuf);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indexData, gl.STATIC_DRAW);
+
+    const stride = 11 * 4;
+    const locPos = gl.getAttribLocation(prog, "aPos");
+    const locUv = gl.getAttribLocation(prog, "aUv");
+    const locMeta = gl.getAttribLocation(prog, "aMeta");
+    const locFlag = gl.getAttribLocation(prog, "aFlag");
     gl.enableVertexAttribArray(locPos);
-    gl.vertexAttribPointer(locPos, 4, gl.FLOAT, false, stride, 0);
-    gl.enableVertexAttribArray(locCol);
-    gl.vertexAttribPointer(locCol, 4, gl.FLOAT, false, stride, 16);
+    gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(locUv);
+    gl.vertexAttribPointer(locUv, 2, gl.FLOAT, false, stride, 12);
+    gl.enableVertexAttribArray(locMeta);
+    gl.vertexAttribPointer(locMeta, 4, gl.FLOAT, false, stride, 20);
+    gl.enableVertexAttribArray(locFlag);
+    gl.vertexAttribPointer(locFlag, 2, gl.FLOAT, false, stride, 36);
 
     const uMVP = gl.getUniformLocation(prog, "uMVP");
     const uTime = gl.getUniformLocation(prog, "uTime");
     const uProgress = gl.getUniformLocation(prog, "uProgress");
+    const uAtlas = gl.getUniformLocation(prog, "uAtlas");
+    gl.uniform1i(uAtlas, 0);
 
-    let yaw = 0.55, pitch = 0.22, dist = 5.2;
+    // Kamera di-zoom out agar seluruh batang, daun, dan bunga masuk frame
+    let yaw = 0.52, pitch = 0.24, dist = 8.4;
     let dragging = false, lx = 0, ly = 0;
     canvas.addEventListener("pointerdown", (e) => { dragging = true; lx = e.clientX; ly = e.clientY; });
     window.addEventListener("pointerup", () => { dragging = false; });
     window.addEventListener("pointermove", (e) => {
       if (!dragging) return;
       yaw += (e.clientX - lx) * 0.008;
-      pitch = Math.max(-0.5, Math.min(1.2, pitch + (e.clientY - ly) * 0.006));
+      pitch = Math.max(-0.4, Math.min(1.15, pitch + (e.clientY - ly) * 0.006));
       lx = e.clientX; ly = e.clientY;
     });
     canvas.addEventListener("wheel", (e) => {
-      dist = Math.max(2.2, Math.min(12.0, dist + e.deltaY * 0.004));
+      dist = Math.max(4.0, Math.min(18.0, dist + e.deltaY * 0.005));
     }, { passive: true });
 
     const DURATION = 30.0;
@@ -386,16 +514,16 @@
       const activeYaw = yaw + (elapsed >= DURATION ? now * 0.00018 : 0);
       const eye = [
         Math.sin(activeYaw) * Math.cos(pitch) * dist,
-        Math.sin(pitch) * dist + 0.35,
+        Math.sin(pitch) * dist - 0.15,
         Math.cos(activeYaw) * Math.cos(pitch) * dist
       ];
-      const view = lookAt(eye, [0, 0.25, 0], [0, 1, 0]);
+      const view = lookAt(eye, [0, -0.35, 0], [0, 1, 0]);
       const mvp = mulMat4(proj, view);
 
       gl.uniformMatrix4fv(uMVP, false, new Float32Array(mvp));
       gl.uniform1f(uTime, now * 0.001);
       gl.uniform1f(uProgress, elapsed / DURATION);
-      gl.drawArrays(gl.POINTS, 0, COUNT);
+      gl.drawElements(gl.TRIANGLES, QUADS * 6, gl.UNSIGNED_SHORT, 0);
 
       requestAnimationFrame(frame);
     }
